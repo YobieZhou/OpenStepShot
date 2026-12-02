@@ -58,11 +58,15 @@ async function importModel(bytes) {
   return message;
 }
 
+function colorAt(colors, offset) {
+  return Array.from(colors.subarray(offset, offset + 3), (value) => value.toFixed(4)).join(',');
+}
+
 function explicitColors(meshes) {
   const colors = new Set();
   for (const mesh of meshes) {
     for (let i = 0; i < mesh.colors.length; i += 3) {
-      const color = Array.from(mesh.colors.subarray(i, i + 3), (value) => value.toFixed(4)).join(',');
+      const color = colorAt(mesh.colors, i);
       if (color !== '0.4700,0.5700,0.6200') colors.add(color);
     }
   }
@@ -74,8 +78,20 @@ const colors = explicitColors(example.meshes);
 assert.equal(colors.size, 11, 'The STEP example must retain its explicit colors');
 const components = example.roots[0].children;
 const controller = components.find((node) => node.name === 'Controller');
-assert.deepEqual(explicitColors(controller.meshes.map((id) => example.meshes[id])),
-  new Set(['0.0245,0.0331,0.0363', '0.0593,0.0783,0.0946']), 'The face style must override the controller body color');
+// The controller is a 2.2 mm high box with a separate style on its top face.
+const topColors = new Set();
+const bodyColors = new Set();
+for (const id of controller.meshes) {
+  const { positions, index, colors } = example.meshes[id];
+  for (let i = 0; i < index.length; i += 3) {
+    const triangle = index.subarray(i, i + 3);
+    const onTop = triangle.every((vertex) => Math.abs(positions[vertex * 3 + 2] - 2.2) < 1e-5);
+    const surfaceColors = onTop ? topColors : bodyColors;
+    for (const vertex of triangle) surfaceColors.add(colorAt(colors, vertex * 3));
+  }
+}
+assert.deepEqual(topColors, new Set(['0.0593,0.0783,0.0946']), 'Every top triangle must use the controller face style');
+assert.deepEqual(bodyColors, new Set(['0.0245,0.0331,0.0363']), 'The other controller faces must retain the body color');
 const pins = components.filter((node) => node.name === 'Header pin');
 assert.equal(pins.length, 10, 'The public assembly has ten pin instances');
 assert.ok(pins.every((pin) => pin.meshes.length === 1 && pin.meshes[0] === pins[0].meshes[0]),

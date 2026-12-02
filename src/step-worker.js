@@ -40,8 +40,9 @@ function meshPart(kernel, doc, label, shape, linearDeflection) {
   for (let i = 0; i < mesh.faceCount; i++) {
     const color = faceColors.get(mesh.faceGroupsIndexed[i]);
     if (!color) continue;
-    const start = mesh.faceGroups[i * 3] * 3;
-    const end = start + mesh.faceGroups[i * 3 + 1] * 3;
+    // meshShape returns the start and count in index-buffer entries.
+    const start = mesh.faceGroups[i * 3];
+    const end = start + mesh.faceGroups[i * 3 + 1];
     ranges.push({ start, end, color });
   }
   return { positions: mesh.positions, normal: mesh.normals, index, ranges, variants: new Map() };
