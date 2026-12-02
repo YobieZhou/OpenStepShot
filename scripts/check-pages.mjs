@@ -2,13 +2,10 @@ import assert from 'node:assert/strict';
 import { copyFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { runInNewContext } from 'node:vm';
-import createOcct from '@tx-code/occt-js';
 
-const { values } = parseArgs({ options: { stage: { type: 'string' } } });
+const { values } = parseArgs({ options: { stage: { type: 'string' }, model: { type: 'string' } } });
 const dist = new URL('../dist/', import.meta.url);
 const samplePath = 'examples/sample-module.step';
-const workerPath = 'step-worker.js';
 
 const html = await readFile(new URL('index.html', dist), 'utf8');
 const githubLink = html.match(/<a\b[^>]*\bid="github-link"[^>]*>/i)?.[0];
@@ -24,18 +21,19 @@ assert.match(styleTags[0][1], /^\.\/assets\/[\w.-]+\.css$/, 'CSS must resolve un
 const scriptPath = scriptTags[0][1].slice(2);
 const stylePath = styleTags[0][1].slice(2);
 const app = await readFile(new URL(scriptPath, dist), 'utf8');
-const parser = app.match(/new URL\(["'`](occt-js-[\w-]+\.js)["'`],\s*import\.meta\.url\)/);
-const wasm = app.match(/new URL\(["'`](occt-js-[\w-]+\.wasm)["'`],\s*import\.meta\.url\)/);
-assert.ok(parser && wasm, 'OCCT JavaScript and WASM must resolve relative to the application bundle');
-assert.ok(app.includes(workerPath), 'The application must load the STEP worker');
+const worker = app.match(/new URL\(["'`](step-worker-[\w-]+\.js)["'`],\s*import\.meta\.url\)/);
+const wasm = app.match(/new URL\(["'`](occt-wasm-[\w-]+\.wasm)["'`],\s*import\.meta\.url\)/);
+assert.ok(worker && wasm, 'The STEP worker and WASM must resolve relative to the application bundle');
 assert.ok(app.includes(samplePath), 'The application must offer the public STEP example');
-assert.doesNotMatch(app, /["'`]\/(?:step-worker\.js|examples\/sample-module\.step)["'`]/, 'The worker and example must resolve under a Pages repository subpath');
+assert.doesNotMatch(app, /["'`]\/examples\/sample-module\.step["'`]/, 'The example must resolve under a Pages repository subpath');
 
-const parserPath = `assets/${parser[1]}`;
+const workerPath = `assets/${worker[1]}`;
 const wasmPath = `assets/${wasm[1]}`;
 const siteFiles = [
-  'index.html', scriptPath, stylePath, parserPath, wasmPath, workerPath, samplePath,
-  'licenses/three.txt', 'licenses/occt-js.txt', 'licenses/sources.txt',
+  'index.html', scriptPath, stylePath, workerPath, wasmPath, samplePath,
+  'licenses/three.txt', 'licenses/sources.txt', 'licenses/SOURCE.txt', 'licenses/LICENSE-MIT',
+  'licenses/LICENSE-APACHE', 'licenses/LICENSE_LGPL_21.txt', 'licenses/OCCT_LGPL_EXCEPTION.txt',
+  'licenses/LICENSE_RAPIDJSON.txt',
 ];
 const files = new Map(await Promise.all(siteFiles.map(async (path) => {
   const contents = await readFile(new URL(path, dist));
@@ -46,23 +44,49 @@ const files = new Map(await Promise.all(siteFiles.map(async (path) => {
 const sample = files.get(samplePath);
 assert.match(sample.toString('utf8', 0, 64), /^ISO-10303-21;/, 'The public example must be a STEP file');
 
-let message;
-const self = { postMessage: (result) => { message = result; } };
-runInNewContext(files.get(workerPath).toString('utf8'), { self, OcctJS: createOcct, TextDecoder }, { filename: workerPath });
-await self.onmessage({ data: { buffer: sample, wasmBinary: files.get(wasmPath) } });
-assert.ok(message, 'The STEP worker did not report a result');
-assert.equal(message.error, undefined, message.error);
-assert.ok(message.roots.length, 'The STEP example must have model nodes');
-
-const colors = new Set();
-for (const mesh of message.meshes) {
-  if (!mesh) continue;
-  for (let i = 0; i < mesh.colors.length; i += 3) {
-    const color = [mesh.colors[i], mesh.colors[i + 1], mesh.colors[i + 2]].map((value) => value.toFixed(4)).join(',');
-    if (color !== '0.4700,0.5700,0.6200') colors.add(color);
-  }
+globalThis.self = { location: new URL(workerPath, dist) };
+await import(new URL(workerPath, dist));
+async function importModel(bytes) {
+  let message;
+  self.postMessage = (data, transfer) => { message = structuredClone(data, { transfer }); };
+  const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  await self.onmessage({ data: { buffer, wasmUrl: new URL(wasmPath, dist).href } });
+  assert.ok(message, 'The STEP worker did not report a result');
+  assert.equal(message.error, undefined, message.error);
+  assert.ok(message.roots.length && message.meshes.some((mesh) => mesh?.index.length >= 3),
+    'The STEP file must produce a renderable model');
+  return message;
 }
-assert.ok(colors.size >= 2, 'The STEP example must retain at least two explicit colors');
+
+function explicitColors(meshes) {
+  const colors = new Set();
+  for (const mesh of meshes) {
+    for (let i = 0; i < mesh.colors.length; i += 3) {
+      const color = Array.from(mesh.colors.subarray(i, i + 3), (value) => value.toFixed(4)).join(',');
+      if (color !== '0.4700,0.5700,0.6200') colors.add(color);
+    }
+  }
+  return colors;
+}
+
+const example = await importModel(sample);
+const colors = explicitColors(example.meshes);
+assert.equal(colors.size, 11, 'The STEP example must retain its explicit colors');
+const components = example.roots[0].children;
+const controller = components.find((node) => node.name === 'Controller');
+assert.deepEqual(explicitColors(controller.meshes.map((id) => example.meshes[id])),
+  new Set(['0.0245,0.0331,0.0363', '0.0593,0.0783,0.0946']), 'The face style must override the controller body color');
+const pins = components.filter((node) => node.name === 'Header pin');
+assert.equal(pins.length, 10, 'The public assembly has ten pin instances');
+assert.ok(pins.every((pin) => pin.meshes.length === 1 && pin.meshes[0] === pins[0].meshes[0]),
+  'Repeated pins must reuse one geometry');
+const pinOffsets = pins.map((pin) => pin.transform[12]).sort((a, b) => a - b);
+assert.ok(pinOffsets.every((x, i) => Math.abs(x - (9.1 + 2.54 * i)) < 1e-5), 'Pin placements must preserve the 2.54 mm pitch');
+
+if (values.model) {
+  const model = await importModel(await readFile(values.model));
+  console.log(`Verified local STEP import with ${model.meshes.length} meshes`);
+}
 
 if (values.stage) {
   const stage = resolve(values.stage);
